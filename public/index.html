@@ -1006,8 +1006,8 @@ const BACKEND = (typeof location!=='undefined' && /^https?:/.test(location.proto
 // ── Build stamp ───────────────────────────────────────────────────────────────
 // This page self-reports its own build. The SERVER's build is fetched live from
 // /api/version — never hardcoded here, or it could report a server that isn't deployed.
-const APP_VERSION='4.2';
-const APP_BUILT_AT='2026-11-07T17:14:34Z';   // UTC; displayed in the device's local time
+const APP_VERSION='4.3';
+const APP_BUILT_AT='2026-12-24T23:00:35Z';   // UTC; displayed in the device's local time
 
 function fmtBuildTime(iso){
   try{
@@ -3450,7 +3450,7 @@ async function fetchQ(category, qIndex){
       _log.tries.push({n:attempt+1, result:'fresh'});
       _log.outcome='fresh';
       if(DEBUG_DEDUP) _dedupLog.push(_log);
-      dbRecordQuestion(category, qIndex*100+100, fp, qObj.answer||'');
+      dbRecordQuestion(category, qIndex*100+100, fp, qObj.answer||'', qObj.question);
       return qObj;
     }
     const kind=ansHit?'answer':'fingerprint';
@@ -3466,7 +3466,7 @@ async function fetchQ(category, qIndex){
     const bfp=makeFingerprint(best.question||'');
     _log.outcome='fallback'; _log.fallbackSeen=bestSeen;
     if(DEBUG_DEDUP) _dedupLog.push(_log);
-    dbRecordQuestion(category, qIndex*100+100, bfp, best.answer||'');
+    dbRecordQuestion(category, qIndex*100+100, bfp, best.answer||'', best.question);
     return best;
   }
   // Every attempt failed to generate a valid question — signal the caller to let the user retry.
@@ -4014,12 +4014,12 @@ function flagQuestion(reason){
   }).catch(()=>{});
 }
 
-async function dbRecordQuestion(category, tier, fingerprint, answer){
+async function dbRecordQuestion(category, tier, fingerprint, answer, question){
   try{
     const r=await fetch(BACKEND+'/api/questions',{
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({category,tier,fingerprint,answer})
+      body:JSON.stringify({category,tier,fingerprint,answer,question})
     });
     // A failed write is the quiet killer: nothing is stored, so every future
     // lookup finds nothing, so every question looks new.

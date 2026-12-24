@@ -3,15 +3,16 @@ const cors = require('cors');
 const fetch = require('node-fetch');
 const { createClient } = require('@supabase/supabase-js');
 const path = require('path');
+const stats = require('./stats');
 
 // ── Build stamp ───────────────────────────────────────────────────────────────
 // Bump BUILD every time this file ships. BUILT_AT is UTC (clients localize it).
-const VERSION = '3.30';
-const BUILT_AT = '2026-08-07T15:29:40Z';
+const VERSION = '3.31';
+const BUILT_AT = '2026-12-24T23:00:35Z';
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));   // the Analyze prompt carries hundreds of questions
 
 // Reports what the LIVE backend is actually running (never hardcode this in a page).
 app.get('/api/version', (req, res) => {
@@ -389,14 +390,18 @@ app.post('/api/questions/check', async (req, res) => {
 });
 
 app.post('/api/questions', async (req, res) => {
-  const { category, tier, fingerprint, answer } = req.body;
+  const { category, tier, fingerprint, answer, question } = req.body;
   const row = { category, tier, fingerprint };
   if (answer !== undefined) row.answer = answer;
-  const { data, error } = await supabase
-    .from('questions')
-    .insert(row)
-    .select()
-    .single();
+  if (question) row.question = String(question).slice(0, 1000);
+  const save = () => supabase.from('questions').insert(row).select().single();
+  let { data, error } = await save();
+  // Dedup depends on this row. If the `question` column hasn't been added yet,
+  // save without the text rather than losing the row.
+  if (error && row.question && /question/.test(error.message) && /column/.test(error.message)) {
+    delete row.question;
+    ({ data, error } = await save());
+  }
   if (error) return res.status(500).json({ error: error.message });
   res.json(data);
 });
@@ -460,18 +465,23 @@ app.get('/api/questions/recent/:category', async (req, res) => {
 
 // ── Stats: all-time by-tier aggregate (server-side) ────────────────────────────
 app.get('/api/stats/tiers', async (req, res) => {
-  let q = supabase.from('attempts')
-    .select('tier, correct, is_steal, mode, category, attempted_at')
-    .order('attempted_at', { ascending: true });
+  // Every version, every row: one read feeds both the selected ruleset and byVersion.
+  let everything;
+  try {
+    everything = await stats.fetchAll(() => supabase.from('attempts')
+      .select('id, tier, correct, is_steal, mode, category, attempted_at, difficulty_ruleset_version')
+      .order('attempted_at', { ascending: true }).order('id', { ascending: true }));
+  } catch (e) { return res.status(500).json({ error: e.message }); }
   const rs = req.query.ruleset;
-  if (rs !== undefined && rs !== '') q = q.eq('difficulty_ruleset_version', Number(rs));
-  const { data, error } = await q;
-  if (error) return res.status(500).json({ error: error.message });
+  const picked = (rs !== undefined && rs !== '')
+    ? everything.filter(r => r.difficulty_ruleset_version === Number(rs)) : everything;
   // Each difficulty mode is measured SEPARATELY, against its own (nudged) targets.
   // Mixing them would make a correct ruleset look mis-calibrated.
   // Legacy rows have mode null — treat those as normal.
   const mode = req.query.mode || 'normal';
-  const all = data || [];
+  // FIRST TRIES ONLY from here down. Steals are reported on their own — see stats.js.
+  const all = picked.filter(stats.isFirst);
+  const someone = stats.someoneByMode(stats.outcomes(picked));
   const rows = all.filter(r => (r.mode || 'normal') === mode);
   const excluded = all.length - rows.length;
   const byTier = {}, byCat = {}, byCatTier = {}, byMode = {};
@@ -489,7 +499,10 @@ app.get('/api/stats/tiers', async (req, res) => {
     byCatTier[cat][t].att++; if (r.correct) byCatTier[cat][t].ok++;
     const m = r.mode || 'normal';
     byMode[m] = (byMode[m] || 0) + 1;
-    if (r.is_steal) { steals.att++; if (r.correct) steals.ok++; }
+  });
+  picked.forEach(r => {
+    if (stats.isFirst(r) || stats.modeOf(r) !== mode) return;
+    steals.att++; if (r.correct) steals.ok++;
   });
   // Trend: split time-ordered answers into up to 10 sequential buckets (drift over time)
   const trend = [];
@@ -547,29 +560,39 @@ app.get('/api/stats/tiers', async (req, res) => {
   // Thin versions are returned too, flagged rather than filtered: a version that
   // flopped after nine answers is still history the reader should see.
   const byVersion = {};
-  {
-    const { data: vd, error: verr } = await supabase
-      .from('attempts')
-      .select('tier, correct, mode, difficulty_ruleset_version')
-      .limit(100000);
-    if (!verr) {
-      (vd || []).forEach(r => {
-        const v = r.difficulty_ruleset_version;
-        if (v === null || v === undefined) return;      // pre-ruleset rows can't be compared
-        const m = r.mode || 'normal';
-        if (!byVersion[v]) byVersion[v] = {};
-        if (!byVersion[v][m]) byVersion[v][m] = {};
-        if (!byVersion[v][m][r.tier]) byVersion[v][m][r.tier] = { att: 0, ok: 0 };
-        byVersion[v][m][r.tier].att++;
-        if (r.correct) byVersion[v][m][r.tier].ok++;
-      });
-    }
-  }
+  everything.filter(stats.isFirst).forEach(r => {
+    const v = r.difficulty_ruleset_version;
+    if (v === null || v === undefined) return;      // pre-ruleset rows can't be compared
+    const m = stats.modeOf(r);
+    if (!byVersion[v]) byVersion[v] = {};
+    if (!byVersion[v][m]) byVersion[v][m] = {};
+    if (!byVersion[v][m][r.tier]) byVersion[v][m][r.tier] = { att: 0, ok: 0 };
+    byVersion[v][m][r.tier].att++;
+    if (r.correct) byVersion[v][m][r.tier].ok++;
+  });
 
   res.json({ byTier, byCat, byCatTier, byMode, steals, total, totalOK, trend, excluded, mode, modeCounts, tiersByMode, trendByMode,
-    byVersion,
+    byVersion, someone,
     categoriesAll: [...new Set(all.map(r => r.category).filter(Boolean))].sort(),
     totalAll: all.length });
+});
+
+// ── Evidence for the Analyze button: the questions people got and missed, and
+// comparisons that allow for who was playing. Read only when Analyze is pressed.
+app.get('/api/stats/evidence', async (req, res) => {
+  const version = Number(req.query.ruleset);
+  if (!Number.isInteger(version)) return res.status(400).json({ error: 'ruleset is required' });
+  try {
+    const [attempts, questions] = await Promise.all([
+      stats.fetchAll(() => supabase.from('attempts')
+        .select('id, player_id, tier, correct, is_steal, mode, category, attempted_at, difficulty_ruleset_version')
+        .order('attempted_at', { ascending: true }).order('id', { ascending: true })),
+      // '*' so this works before and after the `question` column is added
+      stats.fetchAll(() => supabase.from('questions').select('*')
+        .order('asked_at', { ascending: true }).order('id', { ascending: true }))
+    ]);
+    res.json(stats.evidence(attempts, questions, version));
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Difficulty rulesets: list versions for the stats dropdown ──────────────────
