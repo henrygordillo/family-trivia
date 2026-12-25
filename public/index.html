@@ -1006,8 +1006,8 @@ const BACKEND = (typeof location!=='undefined' && /^https?:/.test(location.proto
 // ── Build stamp ───────────────────────────────────────────────────────────────
 // This page self-reports its own build. The SERVER's build is fetched live from
 // /api/version — never hardcoded here, or it could report a server that isn't deployed.
-const APP_VERSION='4.4';
-const APP_BUILT_AT='2026-12-24T23:48:09Z';   // UTC; displayed in the device's local time
+const APP_VERSION='4.5';
+const APP_BUILT_AT='2026-12-25T00:11:36Z';   // UTC; displayed in the device's local time
 
 function fmtBuildTime(iso){
   try{
@@ -1348,6 +1348,7 @@ function loadSave(){
 }
 
 async function resumeGame(s){
+  resetAhead();
   Object.assign(G, s.g);
   G.curCat=null; G.curQ=null; G.curPts=0;
   G.answererIdx=null; G.wrongPlayers=[]; G.stealMode=false;
@@ -2547,6 +2548,7 @@ async function startGame(){
   G.numQ=5; // fixed at 5 questions per category
   G.hjQCount=0;
   G.used={}; G.qData={}; G.askedQuestions=[];
+  resetAhead();             // a re-deal or a new game throws away what was built
   G.wrongPlayers=[]; G.stealMode=false;
   G.answererIdx=null;
   G.nextPickerIdx=null; // set after turnOrder built
@@ -2749,7 +2751,7 @@ async function pickQ(ci,qi){
   G.phase='reading';        // we've left the board — the TV should stop showing it
   pushToTV();               // "Papa picked Science for 100 — writing the question…" 
   try{
-    G.qData[key]=await fetchQ(G.categories[ci],qi);
+    G.qData[key]=await takeQuestion(ci,qi);
   }catch(e){
     delete G.qData[key];
     G.genFails = G.genFails || {};
@@ -2776,6 +2778,7 @@ async function pickQ(ci,qi){
 
   const qd=G.qData[key];
   G.askedQuestions.push({q:qd.question,a:qd.answer});
+  startAhead();             // they're reading now: use the time
 
   document.getElementById('qText').textContent=qd.question;
   document.getElementById('qMini').textContent=qd.question;
@@ -3413,15 +3416,111 @@ function saveRejected(q, why, category, tier){
   }).catch(()=>{});
 }
 
+// ── Building ahead ──────────────────────────────────────────────────────────
+// People read and think for longer than a question takes to write, so once the
+// first tile has been tapped the rest of the board is written in the background.
+// Not before: until then the board can still be dealt again.
+//
+// This lives outside G on purpose. G is what gets sent to the other screens and
+// saved to disk; unplayed questions and their answers must do neither.
+const AHEAD_WORKERS=2;
+let _ahead=null;
+function resetAhead(){ _ahead={ready:new Map(), busy:new Map(), tapped:new Set(), dropped:new Set(), fails:{}, workers:0}; }
+resetAhead();
+
+function nextAhead(job){
+  const live=G.phase!=='pick' ? `${G.curCat}-${G.curQ}` : null;    // on screen right now
+  const cats=new Set([...job.busy.keys()].map(k=>k.split('-')[0]));
+  let second=null;
+  for(let qi=0;qi<G.numQ;qi++) for(let ci=0;ci<G.numCats;ci++){
+    const key=`${ci}-${qi}`;
+    if(key===live || G.used[key] || (G.blocked||{})[key] || job.ready.has(key) ||
+       job.busy.has(key) || job.tapped.has(key) || (job.fails[key]||0)>=2) continue;
+    // Two at once in one category would not see each other and could match.
+    if(!cats.has(String(ci))) return {key,ci,qi};
+    second=second||{key,ci,qi};
+  }
+  return second;
+}
+
+async function aheadWorker(job){
+  const alive=()=>job===_ahead && _inGame;
+  while(alive()){
+    const t=nextAhead(job);
+    if(!t) return;
+    const work=writeQuestion(G.categories[t.ci], t.qi,
+      {lanes:1, cancelled:()=>!alive()||job.dropped.has(t.key)}).catch(()=>null);
+    job.busy.set(t.key, work);
+    const res=await work;
+    job.busy.delete(t.key);
+    if(!alive()) return;
+    if(job.tapped.has(t.key) || G.used[t.key]) continue;    // takeQuestion has it from here
+    // A doubtful one is not kept: nobody is waiting, so try again instead.
+    if(res && !res.doubt && !answerTaken(res.q.answer)) job.ready.set(t.key, res);
+    else{
+      job.fails[t.key]=(job.fails[t.key]||0)+1;
+      if(!res) await new Promise(r=>setTimeout(r,3000));     // server trouble: don't hammer it
+    }
+  }
+}
+function startAhead(){
+  const job=_ahead;
+  while(job.workers<AHEAD_WORKERS){
+    job.workers++;
+    aheadWorker(job).catch(()=>{}).then(()=>{ job.workers--; });
+  }
+}
+
+// Answers already spent in this game or waiting on this board.
+function answerTaken(answer){
+  const a=normAnswer(answer);
+  if(!a) return false;
+  return G.askedQuestions.some(x=>normAnswer(x.a)===a) ||
+         [..._ahead.ready.values()].some(r=>normAnswer(r.q.answer)===a);
+}
+
+// The question for a tapped tile: instant if it was built ahead. If it is still
+// being written, a full-speed attempt races it and the first to finish is used.
+async function takeQuestion(ci, qi){
+  const job=_ahead, key=`${ci}-${qi}`, cat=G.categories[ci];
+  const built=job.ready.get(key);
+  if(built){ job.ready.delete(key); return deliverQ(cat, qi, built); }
+  const pending=job.busy.get(key);
+  if(!pending) return deliverQ(cat, qi, await writeQuestion(cat, qi));
+  job.tapped.add(key);
+  pending.then(()=>{ job.tapped.delete(key); job.dropped.delete(key); });
+  let settled=false;
+  const res=await new Promise((ok,no)=>{
+    pending.then(r=>{ if(r && !r.doubt && !answerTaken(r.q.answer)) ok(r); });
+    writeQuestion(cat, qi, {cancelled:()=>settled}).then(ok,no);
+  }).finally(()=>{ settled=true; if(job.busy.has(key)) job.dropped.add(key); });
+  return deliverQ(cat, qi, res);
+}
+
+// Only a question somebody actually sees counts as used.
+function deliverQ(category, qIndex, res){
+  dbRecordQuestion(category, qIndex*100+100, makeFingerprint(res.q.question||''), res.q.answer||'', res.q.question);
+  // The warning never says WHY: the reason usually contains the answer, and the
+  // host may be playing.
+  if(res.doubt) toast('\u26a0 The fact check has doubts about this one \u2014 regenerate it if it looks wrong');
+  return res.q;
+}
 async function fetchQ(category, qIndex){
+  return deliverQ(category, qIndex, await writeQuestion(category, qIndex));
+}
+
+// Writes and checks one question. Returns {q, doubt}; records nothing as used.
+async function writeQuestion(category, qIndex, opts={}){
+  const lanes=opts.lanes||LANES, cancelled=opts.cancelled||(()=>false);
   // All generation parameters come from the ACTIVE ruleset (DB), with built-in fallbacks.
   const tiers=rs('tiers');
   const tier=tiers[Math.min(qIndex,tiers.length-1)];
   const target=tierTarget(tier);
 
   let alreadyAsked='';
-  if(G.askedQuestions.length>0){
-    const lines=G.askedQuestions.map((q,i)=>`${i+1}. Q: "${q.q}" A: "${q.a}"`).join('\n');
+  const onBoard=[..._ahead.ready.values()].map(r=>({q:r.q.question,a:r.q.answer}));   // built, not played yet
+  if(G.askedQuestions.length+onBoard.length>0){
+    const lines=G.askedQuestions.concat(onBoard).map((q,i)=>`${i+1}. Q: "${q.q}" A: "${q.a}"`).join('\n');
     alreadyAsked='\n\nQUESTIONS ALREADY ASKED — do NOT repeat these facts, topics, or answers:\n'+lines;
   }
 
@@ -3505,13 +3604,13 @@ async function fetchQ(category, qIndex){
   // another made people wait, so several are written at once and the first clean one
   // is used. The number in the prompt only keeps the lanes from writing the same one.
   const lane=async()=>{
-    while(!winner && attempt<MAX_TRIES && rejected.length<MAX_REJECTS){
+    while(!winner && !cancelled() && attempt<MAX_TRIES && rejected.length<MAX_REJECTS){
       const n=++attempt;
       // Escalate: once the rich prompt has failed a few times, stop fighting it.
-      const useSimple = genFails >= LANES*2;
+      const useSimple = genFails >= lanes*2;
       const qObj=await generateOnce((useSimple ? simplePrompt : prompt)+rejectedNote()+repeatNote()+
         `\n\n(Variation ${n}. Do any checking silently: your reply must start with { and contain only the JSON.)`);
-      if(winner) return;
+      if(winner || cancelled()) return;
       if(!qObj){
         // Generation failed — brief backoff, then retry (doesn't consume the dedup budget)
         genFails++;
@@ -3522,6 +3621,13 @@ async function fetchQ(category, qIndex){
       const fp=makeFingerprint(qObj.question||'');
       const na=normAnswer(qObj.answer||'');
       const ansHit=na && recentAnsSet.has(na);
+      if(answerTaken(qObj.answer)){
+        // Already on this board. Only better than having nothing at all.
+        _log.tries.push({n, result:'collision', kind:'answer', matched:qObj.answer||''});
+        if(best===null){ best=qObj; bestSeen='9999'; }
+        repeats.add(qObj.answer);
+        continue;
+      }
       if(recentFps.has(fp) || ansHit){
         _log.tries.push({n, result:'collision', kind:ansHit?'answer':'fingerprint', matched:ansHit?(qObj.answer||''):''});
         const matches=recent.filter(r=> r.fingerprint===fp || (na && normAnswer(r.answer)===na));
@@ -3544,15 +3650,15 @@ async function fetchQ(category, qIndex){
   };
   // Resolves on the first clean question, without waiting for the slower lanes.
   await new Promise(done=>{
-    let left=LANES;
-    for(let k=0;k<LANES;k++) lane().catch(()=>{}).then(()=>{ if(winner || --left===0) done(); });
+    let left=lanes;
+    for(let k=0;k<lanes;k++) lane().catch(()=>{}).then(()=>{ if(winner || --left===0) done(); });
   });
   if(winner){
     _log.outcome='fresh';
     if(DEBUG_DEDUP) _dedupLog.push(_log);
-    dbRecordQuestion(category, qIndex*100+100, makeFingerprint(winner.question||''), winner.answer||'', winner.question);
-    return winner;
+    return {q:winner, doubt:false};
   }
+  if(cancelled()) throw new Error('cancelled');
 
   // Exhausted tries. A repeat that passes the check beats a new question that failed it.
   if(best){
@@ -3563,19 +3669,13 @@ async function fetchQ(category, qIndex){
       best=null;
     }
   }
-  // Nothing clean. Play the last one rather than stop the game, but say so. The
-  // warning never says WHY: the reason usually contains the answer, and the host
-  // may be playing.
-  if(!best && rejected.length){
-    best=rejected[rejected.length-1].q;
-    toast('\u26a0 The fact check has doubts about this one \u2014 regenerate it if it looks wrong');
-  }
+  // Nothing clean. Play the last one rather than stop the game, but say so.
+  const doubt=!best && rejected.length>0;
+  if(doubt) best=rejected[rejected.length-1].q;
   if(best){
-    const bfp=makeFingerprint(best.question||'');
     _log.outcome='fallback'; _log.fallbackSeen=bestSeen;
     if(DEBUG_DEDUP) _dedupLog.push(_log);
-    dbRecordQuestion(category, qIndex*100+100, bfp, best.answer||'', best.question);
-    return best;
+    return {q:best, doubt};
   }
   // Every attempt failed to generate a valid question — signal the caller to let the user retry.
   _log.outcome='all-failed';
