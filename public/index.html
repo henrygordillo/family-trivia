@@ -1006,8 +1006,8 @@ const BACKEND = (typeof location!=='undefined' && /^https?:/.test(location.proto
 // ── Build stamp ───────────────────────────────────────────────────────────────
 // This page self-reports its own build. The SERVER's build is fetched live from
 // /api/version — never hardcoded here, or it could report a server that isn't deployed.
-const APP_VERSION='4.3';
-const APP_BUILT_AT='2026-12-24T23:00:35Z';   // UTC; displayed in the device's local time
+const APP_VERSION='4.4';
+const APP_BUILT_AT='2026-12-24T23:48:09Z';   // UTC; displayed in the device's local time
 
 function fmtBuildTime(iso){
   try{
@@ -3354,6 +3354,65 @@ function tierTarget(tier){
   return Math.max(15, Math.min(90, Math.round(pct)));
 }
 
+// ── Fact check ──────────────────────────────────────────────────────────────
+// A second model reads every question before anyone sees it. It must never stall
+// the game: slow, broken or unreadable all count as a pass. Only a clear REJECT
+// throws a question away.
+const CHECK_MODEL='claude-sonnet-5-6';
+const CHECK_TIMEOUT_MS=4000;
+const MAX_REJECTS=5;          // after this many, show the last one and warn the host
+const LANES=3;                // questions written at the same time; the first clean one wins
+
+function checkPrompt(q){
+  return `Fact-check this trivia question before a family sees it. The stated answer may be wrong.\n\n`+
+    `QUESTION: ${q.question}\nSTATED ANSWER: ${q.answer}\n\n`+
+    `Work out the answer yourself first, then decide: would this cause an argument at the table?\n`+
+    `REJECT only if:\n`+
+    `- the stated answer is wrong, or another answer fits just as well;\n`+
+    `- a main clue is false: someone who knows the subject would say "that's not right" or think of a different answer;\n`+
+    `- the complete answer is already written in the question.\n`+
+    `Otherwise say OK. Being easy is fine. So are simplifications, common ways of putting things, debatable minor details, and hints that make it easier.\n\n`+
+    `Write one short sentence of reasoning, then on a new line only OK or REJECT.`;
+}
+
+// {ok, checked, why}. `checked:false` means nobody really looked at it.
+async function factCheck(q){
+  const skip={ok:true, checked:false, why:''};
+  const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+  let timer;
+  const timeout=new Promise(r=>{ timer=setTimeout(()=>{ if(ctl) ctl.abort(); r(skip); }, CHECK_TIMEOUT_MS); });
+  const ask=(async()=>{
+    try{
+      const resp=await fetch(BACKEND+'/api/claude',{
+        method:'POST', headers:{'Content-Type':'application/json'}, signal:ctl?ctl.signal:undefined,
+        body:JSON.stringify({model:CHECK_MODEL,max_tokens:400,
+          messages:[{role:'user',content:checkPrompt(q)}]})
+      });
+      if(!resp.ok) return skip;
+      const d=await resp.json();
+      const lines=(d.content?.find(b=>b.type==='text')?.text||'').trim().split('\n').map(l=>l.trim()).filter(Boolean);
+      const verdict=(lines.pop()||'').replace(/[^a-z]/gi,'').toUpperCase();
+      if(verdict==='REJECT') return {ok:false, checked:true, why:lines.join(' ').slice(0,500)};
+      if(verdict==='OK')     return {ok:true,  checked:true, why:''};
+      return skip;
+    }catch(e){ return skip; }
+  })();
+  const out=await Promise.race([ask,timeout]);
+  clearTimeout(timer);
+  return out;
+}
+
+// Kept so we can see how often this happens and whether the check is too strict.
+// Fire-and-forget, like a host's own flag.
+function saveRejected(q, why, category, tier){
+  fetch(BACKEND+'/api/flags',{
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({question:q.question, answer:q.answer||null, explanation:why||null,
+      reason:'auto_check', category, tier, mode:gameMode||'normal',
+      difficulty_ruleset_version:rulesetVersion(), model:rs('model')})
+  }).catch(()=>{});
+}
+
 async function fetchQ(category, qIndex){
   // All generation parameters come from the ACTIVE ruleset (DB), with built-in fallbacks.
   const tiers=rs('tiers');
@@ -3429,39 +3488,88 @@ async function fetchQ(category, qIndex){
   };
 
   let best=null, bestSeen=null;
-  const MAX_TRIES=6;
-  let genFails=0;
-  for(let attempt=0; attempt<MAX_TRIES; attempt++){
-    // Escalate: once the rich prompt has failed a few times, stop fighting it.
-    const useSimple = genFails >= 2;
-    const qObj=await generateOnce(useSimple ? simplePrompt : prompt);
-    if(!qObj){
-      // Generation failed — brief backoff, then retry (doesn't consume the dedup budget)
-      genFails++;
-      _log.tries.push({n:attempt+1, result:'gen-fail', simple:useSimple});
-      await new Promise(r=>setTimeout(r,500));
-      continue;
+  const rejected=[];           // thrown out by the fact check, with the reason
+  // Tell the writer what was wrong, or it tends to write the same thing again.
+  const rejectedNote=()=>rejected.length
+    ? '\n\nREJECTED BY A FACT-CHECKER — write a DIFFERENT question, do not repair these:\n'+
+      rejected.map(r=>`- Q: "${r.q.question}" A: "${r.q.answer}" (${r.why})`).join('\n')
+    : '';
+  // Same for repeats: it often ignores the long list above, but not a direct "you just did".
+  const repeats=new Set();
+  const repeatNote=()=>repeats.size
+    ? '\n\nYou just tried these answers and they were ALREADY USED. Pick a different subject:\n'+[...repeats].join(', ')
+    : '';
+  const MAX_TRIES=9;           // across all lanes
+  let genFails=0, attempt=0, winner=null;
+  // About half of all questions are repeats or fail the check. Trying them one after
+  // another made people wait, so several are written at once and the first clean one
+  // is used. The number in the prompt only keeps the lanes from writing the same one.
+  const lane=async()=>{
+    while(!winner && attempt<MAX_TRIES && rejected.length<MAX_REJECTS){
+      const n=++attempt;
+      // Escalate: once the rich prompt has failed a few times, stop fighting it.
+      const useSimple = genFails >= LANES*2;
+      const qObj=await generateOnce((useSimple ? simplePrompt : prompt)+rejectedNote()+repeatNote()+
+        `\n\n(Variation ${n}. Do any checking silently: your reply must start with { and contain only the JSON.)`);
+      if(winner) return;
+      if(!qObj){
+        // Generation failed — brief backoff, then retry (doesn't consume the dedup budget)
+        genFails++;
+        _log.tries.push({n, result:'gen-fail', simple:useSimple});
+        await new Promise(r=>setTimeout(r,500));
+        continue;
+      }
+      const fp=makeFingerprint(qObj.question||'');
+      const na=normAnswer(qObj.answer||'');
+      const ansHit=na && recentAnsSet.has(na);
+      if(recentFps.has(fp) || ansHit){
+        _log.tries.push({n, result:'collision', kind:ansHit?'answer':'fingerprint', matched:ansHit?(qObj.answer||''):''});
+        const matches=recent.filter(r=> r.fingerprint===fp || (na && normAnswer(r.answer)===na));
+        const lastSeen=matches.map(r=>r.asked_at||'').sort().slice(-1)[0]||'';
+        if(best===null || lastSeen<bestSeen){ best=qObj; bestSeen=lastSeen; }
+        if(qObj.answer) repeats.add(qObj.answer);
+        continue;
+      }
+      const v=await factCheck(qObj);
+      if(winner) return;
+      if(!v.ok){
+        rejected.push({q:qObj, why:v.why});
+        _log.tries.push({n, result:'fact-check'});
+        saveRejected(qObj, v.why, category, qIndex*100+100);
+        continue;
+      }
+      winner=qObj;
+      _log.tries.push({n, result:'fresh'});
     }
-    const fp=makeFingerprint(qObj.question||'');
-    const na=normAnswer(qObj.answer||'');
-    const fpHit=recentFps.has(fp);
-    const ansHit=na && recentAnsSet.has(na);
-    if(!fpHit && !ansHit){
-      _log.tries.push({n:attempt+1, result:'fresh'});
-      _log.outcome='fresh';
-      if(DEBUG_DEDUP) _dedupLog.push(_log);
-      dbRecordQuestion(category, qIndex*100+100, fp, qObj.answer||'', qObj.question);
-      return qObj;
-    }
-    const kind=ansHit?'answer':'fingerprint';
-    _log.tries.push({n:attempt+1, result:'collision', kind, matched:ansHit?(qObj.answer||''):''});
-    if(DEBUG_DEDUP) toast('🔁 Regenerated — '+(ansHit?('answer "'+(qObj.answer||'')+'" seen recently'):'similar wording seen recently'));
-    const matches=recent.filter(r=> r.fingerprint===fp || (na && normAnswer(r.answer)===na));
-    const lastSeen=matches.map(r=>r.asked_at||'').sort().slice(-1)[0]||'';
-    if(best===null || lastSeen<bestSeen){ best=qObj; bestSeen=lastSeen; }
+  };
+  // Resolves on the first clean question, without waiting for the slower lanes.
+  await new Promise(done=>{
+    let left=LANES;
+    for(let k=0;k<LANES;k++) lane().catch(()=>{}).then(()=>{ if(winner || --left===0) done(); });
+  });
+  if(winner){
+    _log.outcome='fresh';
+    if(DEBUG_DEDUP) _dedupLog.push(_log);
+    dbRecordQuestion(category, qIndex*100+100, makeFingerprint(winner.question||''), winner.answer||'', winner.question);
+    return winner;
   }
 
-  // Exhausted tries. If we got a valid (but colliding) question, use the most-forgotten one.
+  // Exhausted tries. A repeat that passes the check beats a new question that failed it.
+  if(best){
+    const v=await factCheck(best);
+    if(!v.ok){
+      rejected.push({q:best, why:v.why});
+      saveRejected(best, v.why, category, qIndex*100+100);
+      best=null;
+    }
+  }
+  // Nothing clean. Play the last one rather than stop the game, but say so. The
+  // warning never says WHY: the reason usually contains the answer, and the host
+  // may be playing.
+  if(!best && rejected.length){
+    best=rejected[rejected.length-1].q;
+    toast('\u26a0 The fact check has doubts about this one \u2014 regenerate it if it looks wrong');
+  }
   if(best){
     const bfp=makeFingerprint(best.question||'');
     _log.outcome='fallback'; _log.fallbackSeen=bestSeen;
@@ -3667,6 +3775,8 @@ function openDedupLog(){
     el.innerHTML=_dedupLog.slice().reverse().map(L=>{
       const tries=L.tries.map(t=>{
         if(t.result==='fresh') return `<div style="color:#3dd5c8;">try ${t.n} \u2192 fresh \u2713 used</div>`;
+        if(t.result==='fact-check') return `<div style="color:#ff8a80;">try ${t.n} \u2192 failed the fact check</div>`;
+        if(t.result==='gen-fail') return `<div style="color:#ff8a80;">try ${t.n} \u2192 no usable question</div>`;
         const detail=t.kind==='answer'?(' \u2014 answer "'+t.matched+'"'):' \u2014 similar wording';
         return `<div style="color:#ff8a80;">try ${t.n} \u2192 collision (${t.kind})${detail}</div>`;
       }).join('');

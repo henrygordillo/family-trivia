@@ -7,8 +7,8 @@ const stats = require('./stats');
 
 // ── Build stamp ───────────────────────────────────────────────────────────────
 // Bump BUILD every time this file ships. BUILT_AT is UTC (clients localize it).
-const VERSION = '3.31';
-const BUILT_AT = '2026-12-24T23:00:35Z';
+const VERSION = '3.32';
+const BUILT_AT = '2026-12-24T23:40:24Z';
 
 const app = express();
 app.use(cors());
@@ -409,7 +409,8 @@ app.post('/api/questions', async (req, res) => {
 // ── Bad questions ───────────────────────────────────────────────────────────
 // Recorded at the moment the host throws one away. A regenerated question used to
 // leave no trace, so a bad-question rate could be felt but never counted.
-const FLAG_REASONS = ['wrong_answer','ambiguous','unclear','repeat','other'];
+// 'auto_check' is not the host: the fact check threw it out before anyone saw it.
+const FLAG_REASONS = ['wrong_answer','ambiguous','unclear','repeat','other','auto_check'];
 
 app.post('/api/flags', async (req, res) => {
   const { question, answer, explanation, reason, category, tier, mode,

@@ -32,7 +32,7 @@ chk('reveal handler bound exactly once',
     (idx.match(/getElementById\('revealBtnFoot'\)\.addEventListener/g)||[]).length===1);
 
 // Server side: an unknown reason must not poison the tallies.
-chk('server constrains the reason set', /FLAG_REASONS\s*=\s*\['wrong_answer','ambiguous','unclear','repeat','other'\]/.test(srv));
+chk('server constrains the reason set', /FLAG_REASONS\s*=\s*\['wrong_answer','ambiguous','unclear','repeat','other','auto_check'\]/.test(srv));
 chk('unknown reasons fall back to other', /FLAG_REASONS\.includes\(reason\)\s*\?\s*reason\s*:\s*'other'/.test(srv));
 chk('flags can be read back with tallies', /app\.get\('\/api\/flags'/.test(srv)
     && /byReason/.test(srv) && /byCatTier/.test(srv));
